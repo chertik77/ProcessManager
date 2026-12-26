@@ -380,7 +380,16 @@ static void draw_table(ViewState *state, int width, int height)
   int rows = table_rows(height);
   Columns columns = table_columns(width);
 
-  draw_card(2, TABLE_Y, width - 4, table_height, NULL);
+  char title[SEARCH_QUERY_SIZE + 48];
+  bool filtered = state->query[0] != '\0';
+
+  if (filtered)
+  {
+    snprintf(title, sizeof(title), "/ %s \u00B7 %d of %d", state->query,
+             state->visible_count, state->processes->count);
+  }
+
+  draw_card(2, TABLE_Y, width - 4, table_height, filtered ? title : NULL);
   draw_table_header(state, &columns, TABLE_Y + 1);
   draw_hline(3, TABLE_Y + 2, width - 6, THEME_BORDER, THEME_BACKGROUND);
 
@@ -403,6 +412,20 @@ static void draw_table(ViewState *state, int width, int height)
 
   const ProcessList *list = state->processes;
 
+  if (state->visible_count == 0 && filtered)
+  {
+    char message[SEARCH_QUERY_SIZE + 32];
+
+    snprintf(message, sizeof(message), "No processes match \"%s\"",
+             state->query);
+
+    int message_x = (width - draw_text_width(message)) / 2;
+
+    draw_text(message_x, TABLE_Y + 3 + (rows / 2), width - 8, THEME_MUTED,
+              THEME_BACKGROUND, message);
+    return;
+  }
+
   if (state->selected < state->scroll)
   {
     state->scroll = state->selected;
@@ -417,14 +440,50 @@ static void draw_table(ViewState *state, int width, int height)
   {
     int index = state->scroll + row;
 
-    if (index >= list->count)
+    if (index >= state->visible_count)
     {
       break;
     }
 
-    draw_row(&list->items[index], &columns, TABLE_Y + 3 + row,
+    draw_row(&list->items[state->visible[index]], &columns, TABLE_Y + 3 + row,
              index == state->selected);
   }
+}
+
+static void draw_search_input(const ViewState *state, int width, int height)
+{
+  int y = height - 1;
+  int text_x = 4;
+
+  draw_text(2, y, 1, THEME_ACCENT | DRAW_BOLD, THEME_BACKGROUND, "/");
+
+  int written = draw_text(text_x, y, SEARCH_QUERY_SIZE, THEME_FOREGROUND,
+                          THEME_BACKGROUND, state->query);
+  int cursor_x = text_x + written;
+
+  if ((state->frame / 6) % 2 == 0)
+  {
+    draw_text(cursor_x, y, 1, THEME_ACCENT, THEME_BACKGROUND, "\u258F");
+  }
+
+  if (state->query[0] == '\0')
+  {
+    draw_text(cursor_x + 1, y, 32, THEME_DIM, THEME_BACKGROUND,
+              "Search by name or PID");
+  }
+
+  char matches[32];
+
+  snprintf(matches, sizeof(matches), "%d %s", state->visible_count,
+           state->visible_count == 1 ? "match" : "matches");
+
+  int clear_x = width - 3 - draw_key_hint_width("esc", "clear");
+  int apply_x = clear_x - 3 - draw_key_hint_width("\u21B5", "apply");
+  int matches_x = apply_x - 3 - draw_text_width(matches);
+
+  draw_text(matches_x, y, 32, THEME_SUBTLE, THEME_BACKGROUND, matches);
+  draw_key_hint(apply_x, y, "\u21B5", "apply");
+  draw_key_hint(clear_x, y, "esc", "clear");
 }
 
 static void draw_footer(const ViewState *state, int width, int height)
@@ -432,14 +491,20 @@ static void draw_footer(const ViewState *state, int width, int height)
   int y = height - 1;
   int x = 2;
 
+  if (state->searching)
+  {
+    draw_search_input(state, width, height);
+    return;
+  }
+
   x += draw_key_hint(x, y, "\u21B5", "details");
+  x += draw_key_hint(x, y, "/", "search");
   x += draw_key_hint(x, y, "s", "sort");
   x += draw_key_hint(x, y, "p", "pause");
-  x += draw_key_hint(x, y, "x", "terminate");
-  x += draw_key_hint(x, y, "X", "kill");
+  x += draw_key_hint(x, y, "x/X", "end");
   x += draw_key_hint(x, y, "q", "quit");
 
-  if (state->loading || state->processes->count == 0)
+  if (state->loading || state->visible_count == 0)
   {
     return;
   }
@@ -447,7 +512,7 @@ static void draw_footer(const ViewState *state, int width, int height)
   char position[32];
 
   snprintf(position, sizeof(position), "%d / %d", state->selected + 1,
-           state->processes->count);
+           state->visible_count);
 
   int position_x = width - 3 - draw_text_width(position);
 
@@ -533,12 +598,12 @@ static void draw_detail(const ViewState *state, int width, int height)
 {
   const ProcessList *list = state->processes;
 
-  if (state->selected < 0 || state->selected >= list->count)
+  if (state->selected < 0 || state->selected >= state->visible_count)
   {
     return;
   }
 
-  const Process *process = &list->items[state->selected];
+  const Process *process = &list->items[state->visible[state->selected]];
   const History *history = &process->history;
   int panel_width = HISTORY_SIZE + 6;
   int panel_height = 17;
@@ -574,7 +639,7 @@ static void draw_detail(const ViewState *state, int width, int height)
   draw_text_clipped(left, y + 3, inner, THEME_MUTED, THEME_BACKGROUND,
                     state->detail_command);
   int footer_y = y + panel_height - 2;
-  int hint_width = draw_text_width("esc") + 3 + draw_text_width("close");
+  int hint_width = draw_key_hint_width("esc", "close");
 
   draw_text(left, footer_y, 16, THEME_DIM, THEME_BACKGROUND, span);
   draw_key_hint(left + inner - hint_width, footer_y, "esc", "close");

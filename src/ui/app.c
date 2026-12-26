@@ -11,6 +11,7 @@
 #include "history.h"
 #include "platform/platform.h"
 #include "process.h"
+#include "search.h"
 #include "system.h"
 #include "ui/draw.h"
 #include "ui/view.h"
@@ -32,40 +33,80 @@ typedef struct App
   pid_t pending_pid;
   ControlAction pending_action;
   char pending_name[PROCESS_NAME_SIZE];
+  int visible_capacity;
   bool running;
 } App;
 
-static pid_t selected_pid(const App *app)
+static Process *selected_process(App *app)
 {
-  const ProcessList *list = &app->processes;
+  const ViewState *view = &app->view;
 
-  if (app->view.selected < 0 || app->view.selected >= list->count)
+  if (view->loading || view->selected < 0 ||
+      view->selected >= view->visible_count)
   {
-    return -1;
+    return NULL;
   }
 
-  return list->items[app->view.selected].pid;
+  return &app->processes.items[view->visible[view->selected]];
 }
 
 static bool select_pid(App *app, pid_t pid)
 {
-  const ProcessList *list = &app->processes;
+  ViewState *view = &app->view;
 
-  for (int i = 0; i < list->count; i++)
+  for (int i = 0; i < view->visible_count; i++)
   {
-    if (list->items[i].pid == pid)
+    if (app->processes.items[view->visible[i]].pid == pid)
     {
-      app->view.selected = i;
+      view->selected = i;
       return true;
     }
   }
 
-  if (app->view.selected >= list->count)
+  if (view->selected >= view->visible_count)
   {
-    app->view.selected = list->count > 0 ? list->count - 1 : 0;
+    view->selected = view->visible_count > 0 ? view->visible_count - 1 : 0;
   }
 
   return false;
+}
+
+static void update_visible(App *app)
+{
+  ViewState *view = &app->view;
+  int count = app->processes.count;
+
+  if (count > app->visible_capacity)
+  {
+    int *grown = realloc(view->visible, (size_t)count * sizeof(int));
+
+    if (grown == NULL)
+    {
+      view->visible_count = 0;
+      return;
+    }
+
+    view->visible = grown;
+    app->visible_capacity = count;
+  }
+
+  view->visible_count = 0;
+
+  for (int i = 0; i < count; i++)
+  {
+    if (search_matches(&app->processes.items[i], view->query))
+    {
+      view->visible[view->visible_count] = i;
+      view->visible_count++;
+    }
+  }
+}
+
+static void apply_query(App *app)
+{
+  update_visible(app);
+  app->view.selected = 0;
+  app->view.scroll = 0;
 }
 
 static const char *error_text(int error)
@@ -104,15 +145,15 @@ static void sample(App *app)
     return;
   }
 
-  pid_t pid = selected_pid(app);
+  const Process *selected = selected_process(app);
+  pid_t pid = selected != NULL ? selected->pid : -1;
   bool first = app->sampled_at == 0;
   bool was_loading = app->view.loading;
   char name[PROCESS_NAME_SIZE] = "";
 
-  if (pid != -1)
+  if (selected != NULL)
   {
-    snprintf(name, sizeof(name), "%s",
-             app->processes.items[app->view.selected].name);
+    snprintf(name, sizeof(name), "%s", selected->name);
   }
 
   if (!first)
@@ -127,6 +168,7 @@ static void sample(App *app)
   app->view.loading = first;
   app->sampled_at = now;
   process_list_sort(&app->processes, app->view.sort_key);
+  update_visible(app);
 
   if (was_loading)
   {
@@ -145,7 +187,7 @@ static void sample(App *app)
 
 static void move_selection(App *app, int delta)
 {
-  int last = app->processes.count - 1;
+  int last = app->view.visible_count - 1;
   int selected = app->view.selected + delta;
 
   if (selected > last)
@@ -165,18 +207,9 @@ static void cycle_sort(App *app)
 {
   app->view.sort_key = sort_key_next(app->view.sort_key);
   process_list_sort(&app->processes, app->view.sort_key);
+  update_visible(app);
   app->view.selected = 0;
   app->view.scroll = 0;
-}
-
-static Process *selected_process(App *app)
-{
-  if (app->view.loading || app->view.selected >= app->processes.count)
-  {
-    return NULL;
-  }
-
-  return &app->processes.items[app->view.selected];
 }
 
 static void toggle_pause(App *app)
@@ -317,30 +350,58 @@ static void refresh_detail(App *app)
   }
 }
 
-static void handle_key(App *app, const struct tb_event *event)
+static void handle_search_key(App *app, const struct tb_event *event)
+{
+  ViewState *view = &app->view;
+  size_t length = strlen(view->query);
+  uint32_t ch = event->key == TB_KEY_SPACE ? ' ' : event->ch;
+
+  if (event->key == TB_KEY_ENTER)
+  {
+    view->searching = false;
+  }
+  else if (event->key == TB_KEY_ESC)
+  {
+    view->searching = false;
+    view->query[0] = '\0';
+    apply_query(app);
+  }
+  else if (event->key == TB_KEY_BACKSPACE || event->key == TB_KEY_BACKSPACE2)
+  {
+    if (length > 0)
+    {
+      view->query[length - 1] = '\0';
+      apply_query(app);
+    }
+  }
+  else if (event->key == TB_KEY_ARROW_DOWN)
+  {
+    move_selection(app, 1);
+  }
+  else if (event->key == TB_KEY_ARROW_UP)
+  {
+    move_selection(app, -1);
+  }
+  else if (event->key == TB_KEY_CTRL_C)
+  {
+    app->running = false;
+  }
+  else if (ch >= 32 && ch < 127 && length + 1 < sizeof(view->query))
+  {
+    view->query[length] = (char)ch;
+    view->query[length + 1] = '\0';
+    apply_query(app);
+  }
+}
+
+static bool handle_move_key(App *app, const struct tb_event *event)
 {
   uint32_t ch = event->ch;
   uint16_t key = event->key;
   int page = view_page_size();
+  int all = app->view.visible_count;
 
-  if (app->view.dialog.open)
-  {
-    handle_dialog_key(app, event);
-    return;
-  }
-
-  if (app->view.detail_open &&
-      (ch == 'q' || key == TB_KEY_ESC || key == TB_KEY_ENTER))
-  {
-    app->view.detail_open = false;
-    return;
-  }
-
-  if (ch == 'q' || key == TB_KEY_ESC || key == TB_KEY_CTRL_C)
-  {
-    app->running = false;
-  }
-  else if (ch == 'j' || key == TB_KEY_ARROW_DOWN)
+  if (ch == 'j' || key == TB_KEY_ARROW_DOWN)
   {
     move_selection(app, 1);
   }
@@ -358,11 +419,61 @@ static void handle_key(App *app, const struct tb_event *event)
   }
   else if (ch == 'g' || key == TB_KEY_HOME)
   {
-    move_selection(app, -app->processes.count);
+    move_selection(app, -all);
   }
   else if (ch == 'G' || key == TB_KEY_END)
   {
-    move_selection(app, app->processes.count);
+    move_selection(app, all);
+  }
+  else
+  {
+    return false;
+  }
+
+  return true;
+}
+
+static void handle_key(App *app, const struct tb_event *event)
+{
+  uint32_t ch = event->ch;
+  uint16_t key = event->key;
+
+  if (app->view.dialog.open)
+  {
+    handle_dialog_key(app, event);
+    return;
+  }
+
+  if (app->view.searching)
+  {
+    handle_search_key(app, event);
+    return;
+  }
+
+  if (app->view.detail_open &&
+      (ch == 'q' || key == TB_KEY_ESC || key == TB_KEY_ENTER))
+  {
+    app->view.detail_open = false;
+    return;
+  }
+
+  if (handle_move_key(app, event))
+  {
+    return;
+  }
+
+  if (key == TB_KEY_ESC && app->view.query[0] != '\0')
+  {
+    app->view.query[0] = '\0';
+    apply_query(app);
+  }
+  else if (ch == 'q' || key == TB_KEY_ESC || key == TB_KEY_CTRL_C)
+  {
+    app->running = false;
+  }
+  else if (ch == '/' && !app->view.detail_open && !app->view.loading)
+  {
+    app->view.searching = true;
   }
   else if (ch == 's')
   {
@@ -461,5 +572,6 @@ int app_run(SortKey sort_key)
 
   tb_shutdown();
   process_list_free(&app.processes);
+  free(app.view.visible);
   return 0;
 }

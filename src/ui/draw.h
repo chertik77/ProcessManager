@@ -44,6 +44,8 @@ int draw_badge(int x, int y, const char *text, uint32_t foreground,
 
 int draw_key_hint(int x, int y, const char *key, const char *label);
 
+int draw_key_hint_width(const char *key, const char *label);
+
 void draw_dot(int x, int y, uint32_t color, uint32_t background);
 
 void draw_spinner(int x, int y, int frame, uint32_t color, uint32_t background);

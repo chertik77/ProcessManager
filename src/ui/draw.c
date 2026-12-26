@@ -347,6 +347,11 @@ int draw_key_hint(int x, int y, const char *key, const char *label)
   return key_width + 1 + label_width + 3;
 }
 
+int draw_key_hint_width(const char *key, const char *label)
+{
+  return draw_text_width(key) + 3 + draw_text_width(label);
+}
+
 void draw_dot(int x, int y, uint32_t color, uint32_t background)
 {
   put(x, y, GLYPH_DOT, color, background);
